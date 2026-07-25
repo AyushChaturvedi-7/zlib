@@ -17,6 +17,13 @@ module Codec.Compression.Zlib.Internal (
   compress,
   decompress,
 
+  -- ** [ZLIB-DBG] labelled variants
+  -- | Identical to 'compress' \/ 'decompress' except that the given label is
+  -- included in the one-line @[ZLIB-DBG]@ record for the operation, so the
+  -- calling API can be identified in the log.
+  compressTagged,
+  decompressTagged,
+
   -- * Monadic incremental interface
   -- $incremental-compression
 
@@ -75,21 +82,26 @@ module Codec.Compression.Zlib.Internal (
   ) where
 
 import Prelude hiding (length)
+import Control.Concurrent (myThreadId)
 import Control.Monad (when)
-import Control.Exception (Exception, throw, assert)
+import Control.Exception (Exception, SomeException, catch, throw, assert)
 import Control.Monad.ST.Lazy hiding (stToIO)
 import Control.Monad.ST.Strict (stToIO)
 import qualified Control.Monad.ST.Unsafe as Unsafe (unsafeIOToST)
 import GHC.Generics (Generic)
-import Data.Bits (toIntegralSized)
+import Data.Bits (toIntegralSized, (.&.), shiftR)
 import qualified Data.ByteString.Lazy as L
 import qualified Data.ByteString.Lazy.Internal as L
 import qualified Data.ByteString          as S
 import qualified Data.ByteString.Internal as S
+import Data.IORef (IORef, newIORef, readIORef, modifyIORef')
 import Data.Maybe (fromMaybe)
 import Data.Word (Word8)
 import Foreign.C (CUInt)
 import GHC.IO (noDuplicate)
+import Numeric (showHex)
+import System.IO (hFlush, stdout)
+import System.IO.Unsafe (unsafePerformIO)
 
 import qualified Codec.Compression.Zlib.Stream as Stream
 import Codec.Compression.Zlib.ByteStringCompat (mkBS, withBS)
@@ -477,11 +489,28 @@ compressST :: Stream.Format -> CompressParams -> CompressStream (ST s)
 -- Chunk size must fit into t'CUInt'.
 compressIO :: Stream.Format -> CompressParams -> CompressStream IO
 
-compress   format params = foldCompressStreamWithInput
-                             L.Chunk L.Empty
-                             (compressStreamST format params)
+compress                 = compressTagged "Internal.compress"
 compressST format params = compressStreamST  format params
 compressIO format params = compressStreamIO  format params
+
+-- | [ZLIB-DBG] 'compress' carrying a label for the calling API. The label,
+-- the parameters actually in force and the input\/output sizes are reported
+-- as a single log line when the compressed stream is fully consumed.
+compressTagged :: String -> Stream.Format -> CompressParams
+               -> L.ByteString -> L.ByteString
+compressTagged api format params input = unsafePerformIO $ do
+    inRef  <- dbgNewCounter
+    outRef <- dbgNewCounter
+    let output = foldCompressStreamWithInput
+                   L.Chunk L.Empty
+                   (compressStreamST format params)
+                   (dbgTap inRef (return ()) input)
+    -- Nothing is forced here: the taps only observe chunks at the moment the
+    -- compressor / the consumer would have forced them anyway.
+    return (dbgTap outRef
+                   (dbgReportCompress api format params inRef outRef)
+                   output)
+{-# NOINLINE compressTagged #-}
 
 -- | Chunk size must fit into t'CUInt'.
 compressStream :: Stream.Format -> CompressParams -> S.ByteString
@@ -611,11 +640,30 @@ decompressST :: Stream.Format -> DecompressParams -> DecompressStream (ST s)
 -- Chunk size must fit into t'CUInt'.
 decompressIO :: Stream.Format -> DecompressParams -> DecompressStream IO
 
-decompress   format params = foldDecompressStreamWithInput
-                               L.Chunk (const L.Empty) throw
-                               (decompressStreamST format params)
+decompress                 = decompressTagged "Internal.decompress"
 decompressST format params = decompressStreamST  format params
 decompressIO format params = decompressStreamIO  format params
+
+-- | [ZLIB-DBG] 'decompress' carrying a label for the calling API. Reports a
+-- single log line when the decompressed stream is fully consumed, or when the
+-- stream fails (in which case the 'DecompressError' message is included and
+-- the error is rethrown exactly as before).
+decompressTagged :: String -> Stream.Format -> DecompressParams
+                 -> L.ByteString -> L.ByteString
+decompressTagged api format params input = unsafePerformIO $ do
+    inRef  <- dbgNewCounter
+    outRef <- dbgNewCounter
+    let onError derr =
+          dbgTrace (dbgReportDecompress api format params inRef outRef (Just derr))
+                   (throw derr)
+        output = foldDecompressStreamWithInput
+                   L.Chunk (const L.Empty) onError
+                   (decompressStreamST format params)
+                   (dbgTap inRef (return ()) input)
+    return (dbgTap outRef
+                   (dbgReportDecompress api format params inRef outRef Nothing)
+                   output)
+{-# NOINLINE decompressTagged #-}
 
 -- | Chunk size must fit into t'CUInt'.
 decompressStream :: Stream.Format -> DecompressParams
@@ -1006,3 +1054,183 @@ toLimitedChunks (L.Chunk x xs) = case int2cuint_safe (S.length x) of
   Nothing -> let (y, z) = S.splitAt (cuint2int (maxBound :: CUInt)) x in
     y : toLimitedChunks (L.Chunk z xs)
   Just{} -> x : toLimitedChunks xs
+
+------------------------------------------------------------------------------
+-- [ZLIB-DBG] always-on instrumentation
+--
+-- Exactly one line on stdout per compress / decompress operation, emitted when
+-- the (lazy) result stream is fully consumed or fails. This package is also
+-- used for HTTP content-encoding, so NO payload bytes are logged: only sizes,
+-- the parameters in force, and - for the zlib format only - the two byte
+-- RFC 1950 header (CMF/FLG), which is what identifies the window size and
+-- compression level to a strict peer.
+------------------------------------------------------------------------------
+
+-- | Master switch for @[ZLIB-DBG]@ logging. Deliberately a top-level literal
+-- constant: no environment variable, no CPP flag, no runtime configuration.
+zlibDbgEnabled :: Bool
+zlibDbgEnabled = True
+
+-- | Emit one @[ZLIB-DBG]@ line on stdout. Never throws.
+zlibDbgLog :: String -> IO ()
+zlibDbgLog msg
+  | not zlibDbgEnabled = return ()
+  | otherwise          = emit `catch` dbgSwallow
+  where
+    emit = do
+      putStrLn ("[ZLIB-DBG] " ++ msg)
+      hFlush stdout
+
+dbgSwallow :: SomeException -> IO ()
+dbgSwallow _ = return ()
+
+-- | Run a logging action when (and only when) the value is forced, then hand
+-- the value back untouched. Same shape as 'Debug.Trace.trace', so it adds no
+-- strictness of its own.
+dbgTrace :: IO () -> a -> a
+dbgTrace act x = unsafePerformIO (act >> return x)
+{-# NOINLINE dbgTrace #-}
+
+-- | Bytes seen so far, plus the first two bytes of the stream.
+data DbgCounter = DbgCounter !Int ![Word8]
+
+dbgNewCounter :: IO (IORef DbgCounter)
+dbgNewCounter = newIORef (DbgCounter 0 [])
+
+dbgCount :: IORef DbgCounter -> S.ByteString -> IO ()
+dbgCount ref bs = modifyIORef' ref bump
+  where
+    bump (DbgCounter n hd) = DbgCounter (n + S.length bs) (extend hd)
+    extend hd@(_:_:_) = hd
+    extend hd         = take 2 (hd ++ S.unpack (S.take 2 bs))
+
+dbgReadCounter :: IORef DbgCounter -> IO (Int, [Word8])
+dbgReadCounter ref = do
+    DbgCounter n hd <- readIORef ref
+    return (n, hd)
+
+-- | Lazily tee a lazy 'L.ByteString': count the bytes the consumer actually
+-- demands, remember the first two, and run @atEnd@ when the consumer forces
+-- past the final chunk. Chunk boundaries and laziness are preserved exactly;
+-- if the stream is never fully consumed, nothing is logged.
+dbgTap :: IORef DbgCounter -> IO () -> L.ByteString -> L.ByteString
+dbgTap ref atEnd = go
+  where
+    go L.Empty        = dbgTrace atEnd L.Empty
+    go (L.Chunk c cs) = dbgTrace (dbgCount ref c) (L.Chunk c (go cs))
+{-# NOINLINE dbgTap #-}
+
+dbgReportCompress :: String -> Stream.Format -> CompressParams
+                  -> IORef DbgCounter -> IORef DbgCounter -> IO ()
+dbgReportCompress api format params inRef outRef = do
+    (inLen,  _)      <- dbgReadCounter inRef
+    (outLen, outHdr) <- dbgReadCounter outRef
+    tid <- myThreadId
+    zlibDbgLog $ "compress api=" ++ api
+      ++ " fmt=" ++ dbgFormatName format
+      ++ " level=" ++ dbgLevel (compressLevel params)
+      ++ " method=" ++ show (compressMethod params)
+      ++ dbgWindowBits format (compressWindowBits params)
+      ++ " memLevel=" ++ dbgMemLevel (compressMemoryLevel params)
+      ++ " strategy=" ++ show (compressStrategy params)
+      ++ " dict=" ++ dbgDict (compressDictionary params)
+      ++ " in=" ++ show inLen
+      ++ " out=" ++ show outLen
+      ++ " ratio=" ++ dbgRatio inLen outLen
+      ++ dbgHeaderInfo format outHdr
+      ++ " tid=" ++ show tid
+
+dbgReportDecompress :: String -> Stream.Format -> DecompressParams
+                    -> IORef DbgCounter -> IORef DbgCounter
+                    -> Maybe DecompressError -> IO ()
+dbgReportDecompress api format params inRef outRef merr = do
+    (inLen,  inHdr) <- dbgReadCounter inRef
+    (outLen, _)     <- dbgReadCounter outRef
+    tid <- myThreadId
+    zlibDbgLog $ "decompress api=" ++ api
+      ++ " fmt=" ++ dbgFormatName format
+      ++ dbgWindowBits format (decompressWindowBits params)
+      ++ " dict=" ++ dbgDict (decompressDictionary params)
+      ++ " allMembers=" ++ show (decompressAllMembers params)
+      ++ " in=" ++ show inLen
+      ++ " out=" ++ show outLen
+      ++ " ratio=" ++ dbgRatio inLen outLen
+      ++ dbgHeaderInfo format inHdr
+      ++ (case merr of
+            Nothing   -> " status=ok"
+            Just derr -> " status=error err=" ++ show derr)
+      ++ " tid=" ++ show tid
+
+dbgFormatName :: Stream.Format -> String
+dbgFormatName format
+  | format == Stream.zlibFormat       = "zlib"
+  | format == Stream.gzipFormat       = "gzip"
+  | format == Stream.rawFormat        = "raw"
+  | format == Stream.gzipOrZlibFormat = "gzipOrZlib"
+  | otherwise                         = "unknown"
+
+dbgLevel :: Stream.CompressionLevel -> String
+dbgLevel (Stream.CompressionLevel n) = show n
+
+dbgMemLevel :: Stream.MemoryLevel -> String
+dbgMemLevel (Stream.MemoryLevel n) = show n
+
+-- | Both the requested window bits and the value actually handed to
+-- @deflateInit2@ \/ @inflateInit2@ (the format shifts it: +16 gzip,
+-- +32 auto-detect, negated for raw).
+dbgWindowBits :: Stream.Format -> Stream.WindowBits -> String
+dbgWindowBits format wb@(Stream.WindowBits n) =
+    " windowBits=" ++ show n ++ " zWindowBits=" ++ show (dbgEffWindowBits format wb)
+
+dbgEffWindowBits :: Stream.Format -> Stream.WindowBits -> Int
+dbgEffWindowBits format (Stream.WindowBits n)
+  | format == Stream.gzipFormat       = n + 16
+  | format == Stream.gzipOrZlibFormat = n + 32
+  | format == Stream.rawFormat        = negate n
+  | otherwise                         = n
+
+-- | Length only - dictionary bytes are never logged.
+dbgDict :: Maybe S.ByteString -> String
+dbgDict Nothing     = "none"
+dbgDict (Just dict) = "set/" ++ show (S.length dict) ++ "B"
+
+-- | out\/in, to three decimal places, without going via 'Double'.
+dbgRatio :: Int -> Int -> String
+dbgRatio inLen outLen
+  | inLen <= 0 = "n/a"
+  | otherwise  = show (thou `div` 1000) ++ "." ++ pad3 (thou `mod` 1000)
+  where
+    thou = (outLen * 1000 + inLen `div` 2) `div` inLen
+    pad3 n | n < 10    = "00" ++ show n
+           | n < 100   = "0"  ++ show n
+           | otherwise = show n
+
+-- | The only payload bytes ever logged: the 2 byte RFC 1950 header.
+dbgHeaderInfo :: Stream.Format -> [Word8] -> String
+dbgHeaderInfo format hdr
+  | format == Stream.zlibFormat = dbgZlibHeader hdr
+  | otherwise                   = " hdr=" ++ dbgHex hdr
+
+dbgZlibHeader :: [Word8] -> String
+dbgZlibHeader (cmf:flg:_) =
+     " cmf=" ++ dbgHexByte cmf
+  ++ " flg=" ++ dbgHexByte flg
+  ++ " cm=" ++ show (cmf .&. 0x0f)
+  ++ " cinfo=" ++ show cinfo
+  ++ " win=" ++ show ((2 :: Int) ^ (cinfo + 8))
+  ++ " fdict=" ++ show ((flg `shiftR` 5) .&. 0x01)
+  ++ " flevel=" ++ show (flg `shiftR` 6)
+  ++ " hdrcheck=" ++ (if hdrWord `mod` 31 == 0 then "ok" else "BAD")
+  where
+    cinfo   = fromIntegral (cmf `shiftR` 4) :: Int
+    hdrWord = fromIntegral cmf * 256 + fromIntegral flg :: Int
+dbgZlibHeader hdr = " hdr=" ++ dbgHex hdr
+
+dbgHex :: [Word8] -> String
+dbgHex [] = "none"
+dbgHex ws = unwords (map dbgHexByte ws)
+
+dbgHexByte :: Word8 -> String
+dbgHexByte w = case showHex w "" of
+                 s@[_] -> '0' : s
+                 s     -> s

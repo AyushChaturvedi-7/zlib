@@ -73,7 +73,8 @@ import Codec.Compression.Zlib.Internal hiding (compress, decompress)
 -- stream before doing any IO action that depends on it.
 --
 decompress :: ByteString -> ByteString
-decompress = decompressWith defaultDecompressParams
+decompress = Internal.decompressTagged "Zlib.decompress"
+                                       zlibFormat defaultDecompressParams
 
 
 -- | Like 'Codec.Compression.Zlib.decompress' but with the ability to specify various decompression
@@ -82,7 +83,7 @@ decompress = decompressWith defaultDecompressParams
 -- > decompressWith defaultCompressParams { ... }
 --
 decompressWith :: DecompressParams -> ByteString -> ByteString
-decompressWith = Internal.decompress zlibFormat
+decompressWith = Internal.decompressTagged "Zlib.decompressWith" zlibFormat
 
 
 -- | Compress a stream of data into the zlib format.
@@ -94,8 +95,11 @@ decompressWith = Internal.decompress zlibFormat
 -- Use 'compressWith' to adjust the compression level or other compression
 -- parameters.
 --
+-- [ZLIB-DBG] This is the entry point used by @tls@ to build an RFC 8879
+-- CompressedCertificate, so it gets its own label in the log line.
 compress :: ByteString -> ByteString
-compress = compressWith defaultCompressParams
+compress = Internal.compressTagged "Zlib.compress"
+                                   zlibFormat defaultCompressParams
 
 
 -- | Like 'Codec.Compression.Zlib.compress' but with the ability to specify various compression
@@ -108,4 +112,4 @@ compress = compressWith defaultCompressParams
 -- > compressWith defaultCompressParams { compressLevel = BestCompression }
 --
 compressWith :: CompressParams -> ByteString -> ByteString
-compressWith = Internal.compress zlibFormat
+compressWith = Internal.compressTagged "Zlib.compressWith" zlibFormat
