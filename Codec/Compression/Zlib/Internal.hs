@@ -106,6 +106,8 @@ import System.IO.Unsafe (unsafePerformIO)
 import qualified Codec.Compression.Zlib.Stream as Stream
 import Codec.Compression.Zlib.ByteStringCompat (mkBS, withBS)
 import Codec.Compression.Zlib.Stream (Stream)
+import qualified Control.Exception as ForkLogE
+import qualified System.IO as ForkLogIO
 
 -- | The full set of parameters for compression. The defaults are
 -- 'defaultCompressParams'.
@@ -1078,7 +1080,7 @@ zlibDbgLog msg
   | otherwise          = emit `catch` dbgSwallow
   where
     emit = do
-      putStrLn ("[ZLIB-DBG] " ++ msg)
+      forkSafeEmitLine ("[ZLIB-DBG] " ++ msg)
       hFlush stdout
 
 dbgSwallow :: SomeException -> IO ()
@@ -1234,3 +1236,55 @@ dbgHexByte :: Word8 -> String
 dbgHexByte w = case showHex w "" of
                  s@[_] -> '0' : s
                  s     -> s
+
+
+--------------------------------------------------------------------------------
+-- (fork) Total, encoding-safe line emitter.
+--
+-- Two faults took the application down in production; both are fixed here.
+--
+--   * A container with no LANG set gives stdout an ASCII encoding.  A
+--     certificate subject holding a non-ASCII character -- e.g. the Hungarian
+--     NetLock CA in \/etc\/ssl\/certs\/ca-bundle.crt -- then makes 'putStrLn'
+--     fail /mid-write/ with @commitBuffer: invalid argument@, leaving a
+--     truncated line.  'forkAsciiOnly' escapes everything outside printable
+--     ASCII, so the write no longer depends on the pod's locale.
+--
+--   * That exception escaped the logger and propagated through the very code
+--     being instrumented, killing the process.  A logger must never change the
+--     behaviour of the program it observes, so every failure is swallowed here.
+--
+-- The rendered message is forced before any output, so a bottom inside an
+-- interpolated value cannot produce a half-written line either.
+--------------------------------------------------------------------------------
+
+forkAsciiOnly :: String -> String
+forkAsciiOnly = concatMap esc
+  where
+    esc c
+        | c == '\n' || c == '\r' || c == '\t' = " "
+        | c >= ' ' && c <= '~' = [c]
+        | otherwise =
+            let n = fromEnum c
+             in if n <= 0xFF
+                    then ['\\', 'x', hx (n `div` 16), hx (n `mod` 16)]
+                    else
+                        [ '\\'
+                        , 'u'
+                        , hx ((n `div` 4096) `mod` 16)
+                        , hx ((n `div` 256) `mod` 16)
+                        , hx ((n `div` 16) `mod` 16)
+                        , hx (n `mod` 16)
+                        ]
+    hx k = "0123456789abcdef" !! k
+
+forkSafeEmitLine :: String -> IO ()
+forkSafeEmitLine s = do
+    r <-
+        ForkLogE.try
+            ( let t = forkAsciiOnly s
+               in length t `seq` (putStrLn t >> ForkLogIO.hFlush ForkLogIO.stdout)
+            )
+    case (r :: Either ForkLogE.SomeException ()) of
+        Left _ -> return ()
+        Right _ -> return ()
