@@ -84,23 +84,22 @@ module Codec.Compression.Zlib.Internal (
 import Prelude hiding (length)
 import Control.Concurrent (myThreadId)
 import Control.Monad (when)
-import Control.Exception (Exception, SomeException, catch, throw, assert)
+import Control.Exception (Exception, throw, assert)
 import Control.Monad.ST.Lazy hiding (stToIO)
 import Control.Monad.ST.Strict (stToIO)
 import qualified Control.Monad.ST.Unsafe as Unsafe (unsafeIOToST)
 import GHC.Generics (Generic)
-import Data.Bits (toIntegralSized, (.&.), shiftR)
+import Data.Bits (toIntegralSized, (.&.), shiftR, shiftL)
 import qualified Data.ByteString.Lazy as L
 import qualified Data.ByteString.Lazy.Internal as L
 import qualified Data.ByteString          as S
 import qualified Data.ByteString.Internal as S
-import Data.IORef (IORef, newIORef, readIORef, modifyIORef')
+import Data.IORef (IORef, newIORef, readIORef, modifyIORef', atomicModifyIORef')
 import Data.Maybe (fromMaybe)
 import Data.Word (Word8)
 import Foreign.C (CUInt)
 import GHC.IO (noDuplicate)
 import Numeric (showHex)
-import System.IO (hFlush, stdout)
 import System.IO.Unsafe (unsafePerformIO)
 
 import qualified Codec.Compression.Zlib.Stream as Stream
@@ -108,6 +107,10 @@ import Codec.Compression.Zlib.ByteStringCompat (mkBS, withBS)
 import Codec.Compression.Zlib.Stream (Stream)
 import qualified Control.Exception as ForkLogE
 import qualified System.IO as ForkLogIO
+-- This module does @import Prelude hiding (length)@, so the emitter has to
+-- reach for 'ForkLogP.length' explicitly. (Without this the fork did not even
+-- typecheck, which is how it was found.)
+import qualified Prelude as ForkLogP
 
 -- | The full set of parameters for compression. The defaults are
 -- 'defaultCompressParams'.
@@ -498,6 +501,13 @@ compressIO format params = compressStreamIO  format params
 -- | [ZLIB-DBG] 'compress' carrying a label for the calling API. The label,
 -- the parameters actually in force and the input\/output sizes are reported
 -- as a single log line when the compressed stream is fully consumed.
+--
+-- The returned 'L.ByteString' is byte-for-byte and chunk-for-chunk what
+-- upstream 'compress' returns, and is exactly as lazy: 'dbgTap' only observes
+-- a chunk at the moment the consumer pattern matches on it. If the caller
+-- never forces the stream to its final 'L.Empty' - e.g. it stops early - no
+-- line is emitted, which is the intended trade (a logger may lose a line; it
+-- may not force something the program would not have forced).
 compressTagged :: String -> Stream.Format -> CompressParams
                -> L.ByteString -> L.ByteString
 compressTagged api format params input = unsafePerformIO $ do
@@ -655,6 +665,10 @@ decompressTagged :: String -> Stream.Format -> DecompressParams
 decompressTagged api format params input = unsafePerformIO $ do
     inRef  <- dbgNewCounter
     outRef <- dbgNewCounter
+    -- Upstream passes 'throw' straight in as the error continuation. The only
+    -- change is that the report runs first; 'derr' is then thrown unmodified,
+    -- so a caller's 'DecompressError' handler still sees exactly what it saw
+    -- before. (The instrumentation introduces no throw of its own.)
     let onError derr =
           dbgTrace (dbgReportDecompress api format params inRef outRef (Just derr))
                    (throw derr)
@@ -1073,24 +1087,98 @@ toLimitedChunks (L.Chunk x xs) = case int2cuint_safe (S.length x) of
 zlibDbgEnabled :: Bool
 zlibDbgEnabled = True
 
--- | Emit one @[ZLIB-DBG]@ line on stdout. Never throws.
+-- | Version of this package, kept in step with @zlib.cabal@ by hand. Only
+-- used for the one-shot provenance banner.
+zlibDbgVersion :: String
+zlibDbgVersion = "0.7.1.1"
+
+-- | Hard cap on a whole rendered log line. 'forkSafeEmitLine' forces the line
+-- with 'length' before writing it, so an unbounded renderer would be a HANG,
+-- not an exception; the cap makes that impossible even for an infinite string.
+zlibDbgMaxLine :: Int
+zlibDbgMaxLine = 4000
+
+-- | Hard cap on any single interpolated field (the caller supplied @api@
+-- label, a zlib error message, ...).
+zlibDbgMaxField :: Int
+zlibDbgMaxField = 200
+
+-- | Bounded, total 'take'. Never inspects more than @n+1@ cells, so it is
+-- safe on an infinite string and on a string whose tail is bottom.
+dbgClip :: Int -> String -> String
+dbgClip n0 = go n0
+  where
+    go :: Int -> String -> String
+    go _ []     = []
+    go n (c:cs)
+      | n <= 0    = "..<clipped>"
+      | otherwise = c : go (n - 1) cs
+
+-- | One-shot cell for the provenance banner. 'atomicModifyIORef'' is
+-- lock-free and never blocks, so concurrent first calls cannot deadlock and
+-- exactly one of them wins the race and emits.
+zlibDbgBannerShown :: IORef Bool
+zlibDbgBannerShown = unsafePerformIO (newIORef False)
+{-# NOINLINE zlibDbgBannerShown #-}
+
+-- | Proof that the instrumented fork - and not Hackage @zlib@ - is what got
+-- linked into the deployed binary. Emitted at most once, immediately before
+-- the first @[ZLIB-DBG]@ record.
+zlibDbgBanner :: IO ()
+zlibDbgBanner = do
+    firstTime <- atomicModifyIORef' zlibDbgBannerShown (\shown -> (True, not shown))
+    when firstTime $
+      forkSafeEmitLine $
+           "[ZLIB-DBG] BUILD-PROVENANCE pkg=zlib version=" ++ zlibDbgVersion
+        ++ " build=instrumented-fork tag=[ZLIB-DBG]"
+        ++ " logger=Codec.Compression.Zlib.Internal"
+        ++ " purpose=euler-api-gateway-outbound-mtls-diagnostics"
+
+-- | Emit one @[ZLIB-DBG]@ line on stdout.
+--
+-- Never throws a synchronous exception: the message is rendered, escaped,
+-- clipped and forced entirely inside 'forkSafeEmitLine's handler. Asynchronous
+-- exceptions ('ThreadKilled', 'System.Timeout.Timeout', heap\/stack overflow)
+-- are deliberately NOT swallowed - see 'forkIsAsyncException'.
 zlibDbgLog :: String -> IO ()
 zlibDbgLog msg
   | not zlibDbgEnabled = return ()
-  | otherwise          = emit `catch` dbgSwallow
-  where
-    emit = do
+  | otherwise          = do
+      zlibDbgBanner
       forkSafeEmitLine ("[ZLIB-DBG] " ++ msg)
-      hFlush stdout
 
-dbgSwallow :: SomeException -> IO ()
-dbgSwallow _ = return ()
+-- | Run a logging action for effect only.
+--
+-- Synchronous failures are discarded - a logger must never change the
+-- behaviour of the program it observes. Asynchronous exceptions are RETHROWN:
+-- swallowing 'ThreadKilled' or 'System.Timeout.Timeout' would silently break
+-- the host application's cancellation and timeout semantics (the @tls@ fork
+-- runs its post-handshake probe under 'System.Timeout.timeout').
+dbgSafeIO :: IO () -> IO ()
+dbgSafeIO act = do
+    r <- ForkLogE.try act
+    case (r :: Either ForkLogE.SomeException ()) of
+      Right _ -> return ()
+      Left e
+        | forkIsAsyncException e -> ForkLogE.throwIO e
+        | otherwise              -> return ()
 
 -- | Run a logging action when (and only when) the value is forced, then hand
 -- the value back untouched. Same shape as 'Debug.Trace.trace', so it adds no
--- strictness of its own.
+-- strictness of its own. Every logging effect in this module goes through
+-- here, so every one of them is covered by 'dbgSafeIO'.
+--
+-- Note on the async rethrow inside 'unsafePerformIO': re-raising here turns
+-- what was an asynchronous exception into a synchronous one, so GHC updates
+-- this thunk with the exception instead of restoring it the way @raiseAsync@
+-- would. In the (very narrow) case where the same lazy 'L.ByteString' cell is
+-- later forced by a different, still-live thread, that thread would see the
+-- 'ForkLogE.ThreadKilled' too. That is accepted deliberately: silently eating
+-- a cancellation would break @timeout@ and @killThread@ for the whole host
+-- application, which is far worse than poisoning one thunk of a value whose
+-- producing thread is being torn down anyway.
 dbgTrace :: IO () -> a -> a
-dbgTrace act x = unsafePerformIO (act >> return x)
+dbgTrace act x = unsafePerformIO (dbgSafeIO act >> return x)
 {-# NOINLINE dbgTrace #-}
 
 -- | Bytes seen so far, plus the first two bytes of the stream.
@@ -1099,12 +1187,23 @@ data DbgCounter = DbgCounter !Int ![Word8]
 dbgNewCounter :: IO (IORef DbgCounter)
 dbgNewCounter = newIORef (DbgCounter 0 [])
 
+-- Total and bounded: at most two 'Word8's are ever retained, and both are
+-- forced, so the counter can neither grow nor accumulate thunks no matter how
+-- many chunks go past.
 dbgCount :: IORef DbgCounter -> S.ByteString -> IO ()
 dbgCount ref bs = modifyIORef' ref bump
   where
     bump (DbgCounter n hd) = DbgCounter (n + S.length bs) (extend hd)
-    extend hd@(_:_:_) = hd
-    extend hd         = take 2 (hd ++ S.unpack (S.take 2 bs))
+
+    extend hd = case hd of
+      (a:b:_) -> a `seq` b `seq` [a, b]
+      [a]     -> case S.unpack (S.take 1 bs) of
+                   (b:_) -> a `seq` b `seq` [a, b]
+                   _     -> a `seq` [a]
+      _       -> case S.unpack (S.take 2 bs) of
+                   (a:b:_) -> a `seq` b `seq` [a, b]
+                   [a]     -> a `seq` [a]
+                   _       -> []
 
 dbgReadCounter :: IORef DbgCounter -> IO (Int, [Word8])
 dbgReadCounter ref = do
@@ -1128,7 +1227,7 @@ dbgReportCompress api format params inRef outRef = do
     (inLen,  _)      <- dbgReadCounter inRef
     (outLen, outHdr) <- dbgReadCounter outRef
     tid <- myThreadId
-    zlibDbgLog $ "compress api=" ++ api
+    zlibDbgLog $ "compress api=" ++ dbgClip zlibDbgMaxField api
       ++ " fmt=" ++ dbgFormatName format
       ++ " level=" ++ dbgLevel (compressLevel params)
       ++ " method=" ++ show (compressMethod params)
@@ -1149,7 +1248,7 @@ dbgReportDecompress api format params inRef outRef merr = do
     (inLen,  inHdr) <- dbgReadCounter inRef
     (outLen, _)     <- dbgReadCounter outRef
     tid <- myThreadId
-    zlibDbgLog $ "decompress api=" ++ api
+    zlibDbgLog $ "decompress api=" ++ dbgClip zlibDbgMaxField api
       ++ " fmt=" ++ dbgFormatName format
       ++ dbgWindowBits format (decompressWindowBits params)
       ++ " dict=" ++ dbgDict (decompressDictionary params)
@@ -1160,7 +1259,9 @@ dbgReportDecompress api format params inRef outRef merr = do
       ++ dbgHeaderInfo format inHdr
       ++ (case merr of
             Nothing   -> " status=ok"
-            Just derr -> " status=error err=" ++ show derr)
+            -- 'DataFormatError' carries a message that ultimately comes from
+            -- the C library, so it is clipped rather than trusted.
+            Just derr -> " status=error err=" ++ dbgClip zlibDbgMaxField (show derr))
       ++ " tid=" ++ show tid
 
 dbgFormatName :: Stream.Format -> String
@@ -1197,6 +1298,7 @@ dbgDict Nothing     = "none"
 dbgDict (Just dict) = "set/" ++ show (S.length dict) ++ "B"
 
 -- | out\/in, to three decimal places, without going via 'Double'.
+-- The @inLen <= 0@ guard is what keeps 'div' \/ 'mod' total here.
 dbgRatio :: Int -> Int -> String
 dbgRatio inLen outLen
   | inLen <= 0 = "n/a"
@@ -1219,7 +1321,8 @@ dbgZlibHeader (cmf:flg:_) =
   ++ " flg=" ++ dbgHexByte flg
   ++ " cm=" ++ show (cmf .&. 0x0f)
   ++ " cinfo=" ++ show cinfo
-  ++ " win=" ++ show ((2 :: Int) ^ (cinfo + 8))
+  -- 'shiftL' rather than '^': totality does not then depend on @cinfo >= 0@.
+  ++ " win=" ++ show ((1 :: Int) `shiftL` (cinfo + 8))
   ++ " fdict=" ++ show ((flg `shiftR` 5) .&. 0x01)
   ++ " flevel=" ++ show (flg `shiftR` 6)
   ++ " hdrcheck=" ++ (if hdrWord `mod` 31 == 0 then "ok" else "BAD")
@@ -1252,12 +1355,53 @@ dbgHexByte w = case showHex w "" of
 --
 --   * That exception escaped the logger and propagated through the very code
 --     being instrumented, killing the process.  A logger must never change the
---     behaviour of the program it observes, so every failure is swallowed here.
+--     behaviour of the program it observes, so every SYNCHRONOUS failure is
+--     swallowed here.
 --
--- The rendered message is forced before any output, so a bottom inside an
--- interpolated value cannot produce a half-written line either.
+-- Three further properties this emitter has to have, and does:
+--
+--   * ASYNCHRONOUS exceptions are rethrown, never swallowed.  A blanket
+--     @try \@SomeException@ also catches 'ThreadKilled', 'AsyncException' and
+--     'System.Timeout.Timeout'; eating those would silently break the host
+--     application's @timeout@ and @killThread@ semantics.
+--
+--   * The line is clipped to 'zlibDbgMaxLine' characters.  The line is forced
+--     with 'length' before it is written, so an unbounded renderer would be a
+--     HANG rather than an exception; clipping first makes even an infinite
+--     string safe.
+--
+--   * The line is fully rendered, escaped and forced BEFORE the stdout handle
+--     is touched.  So (a) a bottom inside an interpolated value cannot produce
+--     a half-written line, and (b) no user thunk is ever forced while the
+--     handle is held, which is what would otherwise make a re-entrant emit
+--     from inside a lazily forced value deadlock.
 --------------------------------------------------------------------------------
 
+-- | True for exceptions that MUST NOT be swallowed by a logger, because they
+-- are the host application's control-flow, not a logging failure:
+--
+--   * anything wrapped in 'ForkLogE.SomeAsyncException' - which is how
+--     'System.Timeout.Timeout' is delivered, and how @async@ delivers
+--     cancellation;
+--   * any 'ForkLogE.AsyncException' - 'ForkLogE.ThreadKilled',
+--     'ForkLogE.UserInterrupt', 'ForkLogE.StackOverflow',
+--     'ForkLogE.HeapOverflow'.
+forkIsAsyncException :: ForkLogE.SomeException -> Bool
+forkIsAsyncException e = wrapped || bare
+  where
+    wrapped = case ForkLogE.fromException e :: Maybe ForkLogE.SomeAsyncException of
+                Just _  -> True
+                Nothing -> False
+    bare    = case ForkLogE.fromException e :: Maybe ForkLogE.AsyncException of
+                Just _  -> True
+                Nothing -> False
+
+-- | Escape to printable ASCII. Total: 'forkHexDigit' cannot index out of
+-- range, and every branch of @esc@ is covered.
+--
+-- Note that this also makes @length@ a DEEP force of the escaped string: to
+-- produce each output cell @esc@ must inspect the corresponding input
+-- character, so forcing the spine forces every character that gets printed.
 forkAsciiOnly :: String -> String
 forkAsciiOnly = concatMap esc
   where
@@ -1267,24 +1411,46 @@ forkAsciiOnly = concatMap esc
         | otherwise =
             let n = fromEnum c
              in if n <= 0xFF
-                    then ['\\', 'x', hx (n `div` 16), hx (n `mod` 16)]
+                    then [ '\\', 'x'
+                         , forkHexDigit (n `div` 16)
+                         , forkHexDigit n
+                         ]
                     else
                         [ '\\'
                         , 'u'
-                        , hx ((n `div` 4096) `mod` 16)
-                        , hx ((n `div` 256) `mod` 16)
-                        , hx ((n `div` 16) `mod` 16)
-                        , hx (n `mod` 16)
+                        , forkHexDigit (n `div` 4096)
+                        , forkHexDigit (n `div` 256)
+                        , forkHexDigit (n `div` 16)
+                        , forkHexDigit n
                         ]
-    hx k = "0123456789abcdef" !! k
 
+-- | Total replacement for @\"0123456789abcdef\" !! k@: @mod@ by a positive
+-- divisor yields a non-negative result for every 'Int', including negatives
+-- and 'minBound', and the fallthrough covers the impossible case anyway.
+forkHexDigit :: Int -> Char
+forkHexDigit k = case drop (k `mod` 16) "0123456789abcdef" of
+    (c:_) -> c
+    []    -> '?'
+
+-- | The line writer. Deliberately taken with a lazy pattern: if this module
+-- ever acquires @Strict@\/@StrictData@ (it has neither today - see the
+-- @LANGUAGE@ header and @zlib.cabal@, which set only @CPP@, @RankNTypes@,
+-- @BangPatterns@, @DeriveGeneric@ and @Trustworthy@), a plain binder would
+-- force the message to WHNF on entry, i.e. OUTSIDE the handler below.
 forkSafeEmitLine :: String -> IO ()
-forkSafeEmitLine s = do
-    r <-
-        ForkLogE.try
-            ( let t = forkAsciiOnly s
-               in length t `seq` (putStrLn t >> ForkLogIO.hFlush ForkLogIO.stdout)
-            )
+forkSafeEmitLine = \(~s) -> do
+    r <- ForkLogE.try (forkEmitNow s)
     case (r :: Either ForkLogE.SomeException ()) of
-        Left _ -> return ()
         Right _ -> return ()
+        Left e
+            | forkIsAsyncException e -> ForkLogE.throwIO e
+            | otherwise              -> return ()
+
+-- | Only ever called from inside 'forkSafeEmitLine's handler, so every step -
+-- rendering, escaping, clipping, forcing, writing and flushing - is covered.
+forkEmitNow :: String -> IO ()
+forkEmitNow s = do
+    let t = dbgClip zlibDbgMaxLine (forkAsciiOnly s)
+    _ <- ForkLogE.evaluate (ForkLogP.length t)
+    putStrLn t
+    ForkLogIO.hFlush ForkLogIO.stdout

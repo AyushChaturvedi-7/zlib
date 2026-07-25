@@ -60,18 +60,20 @@ import Codec.Compression.Zlib.Internal hiding (compress, decompress)
 
 -- | Decompress a stream of data in the raw deflate format.
 decompress :: ByteString -> ByteString
-decompress = decompressWith defaultDecompressParams
+decompress = Internal.decompressTagged "Raw.decompress"
+                                        rawFormat defaultDecompressParams
 
 -- | Like 'Codec.Compression.Zlib.Raw.decompress' but with the ability to specify various decompression
 -- parameters.
 decompressWith :: DecompressParams -> ByteString -> ByteString
-decompressWith = Internal.decompress rawFormat
+decompressWith = Internal.decompressTagged "Raw.decompressWith" rawFormat
 
 -- | Compress a stream of data into the raw deflate format.
 compress :: ByteString -> ByteString
-compress = compressWith defaultCompressParams
+compress = Internal.compressTagged "Raw.compress"
+                                   rawFormat defaultCompressParams
 
 -- | Like 'Codec.Compression.Zlib.Raw.compress' but with the ability to specify various decompression
 -- parameters.
 compressWith :: CompressParams -> ByteString -> ByteString
-compressWith = Internal.compress rawFormat
+compressWith = Internal.compressTagged "Raw.compressWith" rawFormat

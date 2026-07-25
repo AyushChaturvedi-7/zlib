@@ -85,7 +85,8 @@ import Codec.Compression.Zlib.Internal hiding (compress, decompress)
 -- stream before doing any IO action that depends on it.
 --
 decompress :: ByteString -> ByteString
-decompress = decompressWith defaultDecompressParams
+decompress = Internal.decompressTagged "GZip.decompress"
+                                        gzipFormat defaultDecompressParams
 
 
 -- | Like 'Codec.Compression.Gzip.decompress' but with the ability to specify various decompression
@@ -94,7 +95,7 @@ decompress = decompressWith defaultDecompressParams
 -- > decompressWith defaultCompressParams { ... }
 --
 decompressWith :: DecompressParams -> ByteString -> ByteString
-decompressWith = Internal.decompress gzipFormat
+decompressWith = Internal.decompressTagged "GZip.decompressWith" gzipFormat
 
 
 -- | Compress a stream of data into the gzip format.
@@ -107,7 +108,8 @@ decompressWith = Internal.decompress gzipFormat
 -- parameters.
 --
 compress :: ByteString -> ByteString
-compress = compressWith defaultCompressParams
+compress = Internal.compressTagged "GZip.compress"
+                                   gzipFormat defaultCompressParams
 
 
 -- | Like 'Codec.Compression.Gzip.compress' but with the ability to specify various compression
@@ -120,4 +122,4 @@ compress = compressWith defaultCompressParams
 -- > compressWith defaultCompressParams { compressLevel = BestCompression }
 --
 compressWith :: CompressParams -> ByteString -> ByteString
-compressWith = Internal.compress gzipFormat
+compressWith = Internal.compressTagged "GZip.compressWith" gzipFormat
