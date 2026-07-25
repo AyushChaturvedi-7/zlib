@@ -82,7 +82,7 @@ module Codec.Compression.Zlib.Internal (
   ) where
 
 import Prelude hiding (length)
-import Control.Concurrent (myThreadId)
+import Control.Concurrent (MVar, myThreadId, newMVar, withMVar)
 import Control.Monad (when)
 import Control.Exception (Exception, throw, assert)
 import Control.Monad.ST.Lazy hiding (stToIO)
@@ -1358,7 +1358,7 @@ dbgHexByte w = case showHex w "" of
 --     behaviour of the program it observes, so every SYNCHRONOUS failure is
 --     swallowed here.
 --
--- Three further properties this emitter has to have, and does:
+-- Four further properties this emitter has to have, and does:
 --
 --   * ASYNCHRONOUS exceptions are rethrown, never swallowed.  A blanket
 --     @try \@SomeException@ also catches 'ThreadKilled', 'AsyncException' and
@@ -1371,10 +1371,18 @@ dbgHexByte w = case showHex w "" of
 --     string safe.
 --
 --   * The line is fully rendered, escaped and forced BEFORE the stdout handle
---     is touched.  So (a) a bottom inside an interpolated value cannot produce
---     a half-written line, and (b) no user thunk is ever forced while the
---     handle is held, which is what would otherwise make a re-entrant emit
---     from inside a lazily forced value deadlock.
+--     is touched, and before 'forkWriteLock' is taken.  So (a) a bottom inside
+--     an interpolated value cannot produce a half-written line, and (b) no user
+--     thunk is ever forced while the handle or the lock is held, which is what
+--     would otherwise make a re-entrant emit from inside a lazily forced value
+--     deadlock.
+--
+--   * No single physical write exceeds @PIPE_BUF@.  A larger @write(2)@ blocks
+--     inside a @safe@ foreign call where no asynchronous exception can be
+--     delivered, so @timeout@ and @killThread@ stop working and the emitting
+--     thread wedges for as long as the log consumer is stalled.  Long lines are
+--     split into 'forkWriteChunkChars' sized chunks, serialised by
+--     'forkWriteLock' - see 'forkWriteChunkChars'.
 --------------------------------------------------------------------------------
 
 -- | True for exceptions that MUST NOT be swallowed by a logger, because they
@@ -1446,11 +1454,87 @@ forkSafeEmitLine = \(~s) -> do
             | forkIsAsyncException e -> ForkLogE.throwIO e
             | otherwise              -> return ()
 
+-- | Largest number of characters handed to a single 'putStrLn'.
+--
+-- This is not a cosmetic limit; it is what keeps the logger cancellable.
+--
+-- In a container, stdout is a pipe to the log collector. @PIPE_BUF@ is 4096
+-- bytes on Linux, and the kernel reports a pipe writable only once at least
+-- @PIPE_BUF@ bytes are free. A @write(2)@ of no more than @PIPE_BUF@ bytes
+-- therefore never blocks once @poll@ says the fd is ready: GHC does the waiting
+-- in 'GHC.Conc.threadWaitWrite', an ordinary interruptible operation.
+--
+-- A larger write behaves completely differently. On Linux a blocking write of
+-- @n > PIPE_BUF@ bytes to a pipe does not return until all @n@ bytes have been
+-- transferred, so it blocks INSIDE the @safe@ foreign call to @write(2)@ that
+-- GHC's threaded RTS uses for the (blocking) standard handles - and a thread
+-- inside a safe foreign call cannot be delivered an asynchronous exception.
+-- Neither 'System.Timeout.timeout' nor 'Control.Concurrent.killThread' can
+-- rescue it. Every emit here fires from 'dbgTrace', i.e. while a request thread
+-- is forcing a lazy 'L.ByteString' cell, so a stalled log consumer would wedge
+-- that request thread permanently and every other thread that logs would then
+-- queue behind it on the stdout handle.
+--
+-- 'zlibDbgMaxLine' already clips a line to 4000 characters BEFORE the
+-- \"..\<clipped\>\" marker is appended, so a clipped line is a little over this
+-- bound; the split below is what actually guarantees it, and it also keeps the
+-- guarantee if that cap is ever raised. 4000 leaves room for the newline and
+-- for 'forkContPrefix' within @PIPE_BUF@.
+--
+-- 'forkAsciiOnly' has already reduced the line to printable ASCII, so one
+-- character is exactly one byte here whatever encoding stdout carries.
+forkWriteChunkChars :: Int
+forkWriteChunkChars = 4000
+
+-- | Marks the continuation of a line that had to be split across several
+-- physical writes. Keeping the @[ZLIB-DBG]@ prefix means a continuation is
+-- still picked up by a grep for the tag; reassembly is concatenation after
+-- dropping this prefix.
+forkContPrefix :: String
+forkContPrefix = "[ZLIB-DBG] (cont) "
+
+-- | Split a fully rendered, ASCII-only line into physical writes that each stay
+-- within @PIPE_BUF@. Total and terminating: the chunk size is at least 1 and
+-- the input has already been clipped and forced by 'forkEmitNow'.
+forkSplitForWrite :: String -> [String]
+forkSplitForWrite s0 = case splitAt forkWriteChunkChars s0 of
+    (hd, []) -> [hd]
+    (hd, tl) -> hd : goCont tl
+  where
+    contChunk = max 1 (forkWriteChunkChars - ForkLogP.length forkContPrefix)
+    goCont [] = []
+    goCont s  = case splitAt contChunk s of
+        (hd, []) -> [forkContPrefix ++ hd]
+        (hd, tl) -> (forkContPrefix ++ hd) : goCont tl
+
+-- | Serializes the chunks of one logical line.
+--
+-- Without it the continuations of two concurrent lines interleave. (GHC already
+-- releases the stdout handle lock between the internal buffer commits of one
+-- long 'putStrLn', so long lines interleave today; this makes them contiguous.)
+--
+-- It cannot deadlock against the instrumented code: it is private to this
+-- module, nothing outside 'forkEmitNow' can take it, nothing but the stdout
+-- writes runs while it is held, it is never acquired reentrantly - the line is
+-- fully forced before it is taken, so a re-entrant emit from inside a lazily
+-- forced value has already fired - and 'withMVar' releases it on any exception,
+-- including an asynchronous one. A thread waiting here would otherwise be
+-- waiting on the stdout handle's own lock.
+forkWriteLock :: MVar ()
+forkWriteLock = unsafePerformIO (newMVar ())
+{-# NOINLINE forkWriteLock #-}
+
 -- | Only ever called from inside 'forkSafeEmitLine's handler, so every step -
 -- rendering, escaping, clipping, forcing, writing and flushing - is covered.
 forkEmitNow :: String -> IO ()
 forkEmitNow s = do
     let t = dbgClip zlibDbgMaxLine (forkAsciiOnly s)
     _ <- ForkLogE.evaluate (ForkLogP.length t)
-    putStrLn t
+    withMVar forkWriteLock $ \_ -> mapM_ forkPutChunk (forkSplitForWrite t)
+
+-- | One physical write. The 'ForkLogIO.hFlush' per chunk is what keeps the
+-- handle's own buffer from coalescing two chunks into one oversized @write(2)@.
+forkPutChunk :: String -> IO ()
+forkPutChunk c = do
+    putStrLn c
     ForkLogIO.hFlush ForkLogIO.stdout
